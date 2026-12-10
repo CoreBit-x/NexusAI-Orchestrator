@@ -1,6 +1,6 @@
 # NexusAI Orchestrator
 
-[![CI Pipeline](https://github.com)](https://github.com)
+[![CI Pipeline](actions/workflows/ci.yml/badge.svg)](actions/workflows/ci.yml)
 [![Python 3.12+](https://shields.io)](https://python.org)
 [![FastAPI](https://shields.io)](https://tiangolo.com)
 [![License: Non-Commercial](https://shields.io)](./LICENSE)
