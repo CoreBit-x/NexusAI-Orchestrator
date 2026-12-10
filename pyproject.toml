@@ -1,0 +1,21 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors (PEP 8 style violations)
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes (unused imports, undefined names)
+    "I",   # isort (alphabetical and grouped import sorting)
+    "B",   # flake8-bugbear (common design and logic pitfalls)
+    "UP",  # pyupgrade (modern Python 3.12+ syntax)
+]
+ignore = [
+    "B008", # Allow Depends(...) calls in FastAPI endpoint parameter defaults
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
