@@ -163,7 +163,7 @@ curl -X 'POST' \
 ### Real-Time SSE Token Streaming (`GET /api/v1/analyze/stream`)
 ```bash
 curl -X 'GET' \
-  'http://127.0.0.1:8000/api/v1/analyze/stream?prompt=Your%20prompt' \
+  'http://127.0.0.1:8000/api/v1/analyze/stream?prompt=Explain%20Hybrid%20RAG%20in%20one%20sentence' \
   -H 'accept: */*'
 ```
 
