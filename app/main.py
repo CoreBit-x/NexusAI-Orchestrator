@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.api.v1.analyze import router as analyze_router
 from app.api.v1.knowledge import router as knowledge_router
@@ -21,11 +22,14 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize database schema on startup and dispose connection pool on shutdown."""
+    """Initialize database extensions and schema on startup, dispose connection pool on shutdown."""
     async with engine.begin() as conn:
+        if settings.db_backend == "postgres":
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
     yield
     await engine.dispose()
+
 
 
 app = FastAPI(

@@ -172,6 +172,60 @@ class HybridRAGEngine:
         source_filename: str | None = None,
     ) -> RAGQueryResponse:
         """Execute hybrid retrieval (Dense + BM25 + Weighted RRF) and synthesize a grounded LLM answer."""
+        query_vector = await self.embedder.embed_query(question)
+        w_vec = settings.rag_vector_weight
+        w_bm25 = 1.0 - w_vec
+
+        # =================================================================
+        # FAST PATH (PostgreSQL): Single-pass pgvector (halfvec) + FTS + RRF
+        # =================================================================
+        if self.knowledge_repo.is_postgres:
+            pg_results = await self.knowledge_repo.hybrid_search_postgres(
+                query_text=question,
+                query_embedding=query_vector,
+                top_k=top_k,
+                source_filename=source_filename,
+                dense_weight=w_vec,
+                lexical_weight=w_bm25,
+            )
+            if not pg_results:
+                return RAGQueryResponse(
+                    answer="No relevant information was found in the uploaded documents to answer this question.",
+                    citations=[],
+                    telemetry=ExecutionTelemetryMeta(
+                        model_used="none",
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        latency_ms=0.0,
+                    ),
+                )
+
+            context_blocks: list[str] = []
+            citations: list[RAGSourceCitation] = []
+            for rank_num, item in enumerate(pg_results, start=1):
+                context_blocks.append(
+                    f"<context_data>\n[Source {rank_num}] (file: {item.source_filename}, chunk #{item.chunk_index}):\n"
+                    f"{item.content}\n</context_data>"
+                )
+                citations.append(
+                    RAGSourceCitation(
+                        chunk_id=item.id,
+                        source_filename=item.source_filename,
+                        chunk_index=item.chunk_index,
+                        hybrid_score=item.hybrid_score,
+                        excerpt=item.content[:220],
+                    )
+                )
+
+            answer, telemetry = await self.llm_orchestrator.generate_grounded_answer(
+                question=question,
+                context_blocks=context_blocks,
+            )
+            return RAGQueryResponse(answer=answer, citations=citations, telemetry=telemetry)
+
+        # =================================================================
+        # FALLBACK PATH (SQLite / In-Memory Tests): Python Cosine + BM25 + RRF
+        # =================================================================
         chunks = await self.knowledge_repo.get_all_chunks(source_filename=source_filename)
         if not chunks:
             return RAGQueryResponse(
@@ -186,7 +240,6 @@ class HybridRAGEngine:
             )
 
         # 1. Dense semantic vector retrieval
-        query_vector = await self.embedder.embed_query(question)
         vector_scores = [self.cosine_similarity(query_vector, ch.embedding) for ch in chunks]
 
         # 2. Sparse lexical retrieval (Okapi BM25)
@@ -203,10 +256,7 @@ class HybridRAGEngine:
             for rank, (idx, _) in enumerate(sorted(enumerate(bm25_scores), key=lambda x: x[1], reverse=True), start=1)
         }
 
-        rrf_k = 60.0  # Standard smoothing constant from the original RRF paper
-        w_vec = settings.rag_vector_weight
-        w_bm25 = 1.0 - w_vec
-
+        rrf_k = 60.0
         scored_indices: list[tuple[int, float]] = []
         for idx in range(len(chunks)):
             rrf_score = w_vec * (1.0 / (rrf_k + vec_ranks[idx])) + w_bm25 * (1.0 / (rrf_k + bm25_ranks[idx]))
@@ -216,21 +266,28 @@ class HybridRAGEngine:
         top_results = scored_indices[:top_k]
 
         # 4. Assemble cited context blocks for the LLM and structured citations for the client
-        context_blocks: list[str] = []
-        citations: list[RAGSourceCitation] = []
+        context_blocks = []
+        citations = []
 
         for rank_num, (idx, hybrid_score) in enumerate(top_results, start=1):
             ch = chunks[idx]
-            context_blocks.append(f"[Source {rank_num} | File: {ch.source_filename}]\n{ch.content}")
+            context_blocks.append(
+                f"<context_data>\n[Source {rank_num}] (file: {ch.source_filename}, chunk #{ch.chunk_index}):\n"
+                f"{ch.content}\n</context_data>"
+            )
             citations.append(
                 RAGSourceCitation(
                     chunk_id=ch.id,
                     source_filename=ch.source_filename,
                     chunk_index=ch.chunk_index,
-                    hybrid_score=round(hybrid_score, 5),
-                    excerpt=ch.content[:200] + ("..." if len(ch.content) > 200 else ""),
+                    hybrid_score=round(hybrid_score, 6),
+                    excerpt=ch.content[:220],
                 )
             )
 
-        answer, telemetry = await self.llm_orchestrator.generate_grounded_answer(question, context_blocks)
+        answer, telemetry = await self.llm_orchestrator.generate_grounded_answer(
+            question=question,
+            context_blocks=context_blocks,
+        )
         return RAGQueryResponse(answer=answer, citations=citations, telemetry=telemetry)
+

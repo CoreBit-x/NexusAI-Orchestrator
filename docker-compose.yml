@@ -1,14 +1,14 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: nexus_postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nexus}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus_secure_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus_pass}
       POSTGRES_DB: ${POSTGRES_DB:-nexus_db}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_EXTERNAL_PORT:-5433}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -28,12 +28,14 @@ services:
       - path: .env
         required: false
     environment:
+      # Switching the database in Docker (defaults to 'postgres' for production):
       DB_BACKEND: postgres
+      #DB_BACKEND: sqlite
       POSTGRES_HOST: postgres
       POSTGRES_USER: ${POSTGRES_USER:-nexus}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus_secure_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus_pass}
       POSTGRES_DB: ${POSTGRES_DB:-nexus_db}
-      LLM_BASE_URL: ${LLM_BASE_URL:-http://docker.internal}
+      LLM_BASE_URL: http://host.docker.internal:8865/v1
     ports:
       - "8000:8000"
     extra_hosts:

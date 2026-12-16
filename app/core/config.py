@@ -4,6 +4,27 @@ from pydantic import Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+class FieldLimits:
+    """Single source of truth for database column sizes and Pydantic field constraints."""
+
+    # Database & Telemetry limits
+    PROFILE_NAME_MAX_LEN: int = 64
+    MODEL_NAME_MAX_LEN: int = 500
+    FILENAME_MAX_LEN: int = 255
+
+    # API Request limits
+    ANALYZE_TEXT_MIN_LEN: int = 5
+    ANALYZE_TEXT_MAX_LEN: int = 30_000
+    RAG_QUESTION_MIN_LEN: int = 3
+    RAG_QUESTION_MAX_LEN: int = 2_000
+
+    # Domain Structured Output limits
+    FINANCE_SUMMARY_MAX_LEN: int = 300
+    LEGAL_RECOMMENDATIONS_MAX_LEN: int = 400
+    SUPPORT_ACTION_PLAN_MAX_LEN: int = 300
+    UNIVERSAL_SUMMARY_MAX_LEN: int = 350
+
+
 class Settings(BaseSettings):
     """Centralized platform configuration loaded from environment variables and .env file."""
 
@@ -20,7 +41,7 @@ class Settings(BaseSettings):
     rate_limit_window_sec: int = Field(default=60, ge=1)
 
     # LLM provider (local llama.cpp / vLLM or cloud OpenAI-compatible API)
-    llm_base_url: str = "http://0.0.0.0:8865"
+    llm_base_url: str = "http://127.0.0.1:8865/v1"
     llm_api_key: str = "not-needed"
     llm_model_name: str = "auto"
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -30,7 +51,7 @@ class Settings(BaseSettings):
     # Embeddings provider (local HuggingFace model vs. remote OpenAI-compatible API)
     embedding_provider: Literal["local", "api"] = "local"
     local_embedding_model: str = "intfloat/multilingual-e5-small"
-    api_embedding_base_url: str = "http://0.0.0.0:8865"
+    api_embedding_base_url: str = "http://127.0.0.1:8865/v1"
     api_embedding_api_key: str = "not-needed"
     api_embedding_model: str = "nomic-embed-text"
 
