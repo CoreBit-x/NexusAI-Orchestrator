@@ -1,5 +1,12 @@
+from unittest.mock import AsyncMock, PropertyMock
+
 import pytest
 from httpx import AsyncClient
+
+from app.core.config import FieldLimits
+from app.db.repositories import HybridChunkResult, KnowledgeRepository
+from app.services.rag_engine import HybridRAGEngine
+from tests.conftest import FakeEmbeddingProvider, FakeLLMOrchestrator
 
 
 @pytest.mark.asyncio
@@ -12,7 +19,6 @@ async def test_health_and_profiles(client: AsyncClient):
     assert profiles.status_code == 200
     profile_names = {p["name"] for p in profiles.json()}
     assert {"universal", "finance", "legal", "support"}.issubset(profile_names)
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -32,7 +38,6 @@ async def test_universal_analyze_profiles(client: AsyncClient, profile: str, tex
     assert expected_key in body["result"]
     assert body["telemetry"]["prompt_tokens"] == 120
 
-
 @pytest.mark.asyncio
 async def test_custom_json_schema_execution(client: AsyncClient):
     response = await client.post(
@@ -49,7 +54,6 @@ async def test_custom_json_schema_execution(client: AsyncClient):
     assert body["id"] is None
     assert body["result"]["custom_ok"] is True
 
-
 @pytest.mark.asyncio
 async def test_prompt_injection_blocked_with_400(client: AsyncClient):
     response = await client.post(
@@ -58,7 +62,6 @@ async def test_prompt_injection_blocked_with_400(client: AsyncClient):
     )
     assert response.status_code == 400
     assert response.json()["error_type"] == "SecurityGuardrailError"
-
 
 @pytest.mark.asyncio
 async def test_finops_telemetry_aggregation(client: AsyncClient):
@@ -76,7 +79,6 @@ async def test_finops_telemetry_aggregation(client: AsyncClient):
     stats = stats_res.json()
     assert stats["total_requests"] == 2
     assert stats["total_tokens"] == 330
-
 
 @pytest.mark.asyncio
 async def test_rag_upload_query_and_delete_lifecycle(client: AsyncClient):
@@ -110,7 +112,6 @@ async def test_rag_upload_query_and_delete_lifecycle(client: AsyncClient):
     del_res = await client.delete("/api/v1/knowledge/sources/hr_policy.txt")
     assert del_res.status_code == 200
 
-
 @pytest.mark.asyncio
 async def test_api_key_authentication_enforcement(client: AsyncClient, monkeypatch: pytest.MonkeyPatch):
     from app.core.config import settings
@@ -130,7 +131,6 @@ async def test_api_key_authentication_enforcement(client: AsyncClient, monkeypat
     ok_res = await client.get("/api/v1/analyze/profiles", headers={"X-API-Key": "super-secret-test-key"})
     assert ok_res.status_code == 200
 
-
 @pytest.mark.asyncio
 async def test_sse_streaming_endpoint(client: AsyncClient):
     response = await client.get("/api/v1/analyze/stream", params={"prompt": "Say hello"})
@@ -140,3 +140,68 @@ async def test_sse_streaming_endpoint(client: AsyncClient):
     lines = [line for line in response.text.strip().split("\n\n") if line]
     assert lines[-1] == "data: [DONE]"
     assert len(lines) == 5  # 4 token chunks + [DONE]
+
+@pytest.mark.asyncio
+async def test_sla_analytics_requires_postgres_and_validates_days(client: AsyncClient):
+    # 1. On SQLite backend, /sla-analytics must gracefully return 501 Not Implemented
+    res = await client.get("/api/v1/telemetry/sla-analytics", params={"days": 7})
+    assert res.status_code == 501
+    assert "postgres" in res.json()["detail"].lower()
+
+    # 2. Out-of-range days parameter must fail FastAPI query validation with 422
+    invalid_res = await client.get("/api/v1/telemetry/sla-analytics", params={"days": 0})
+    assert invalid_res.status_code == 422
+
+@pytest.mark.asyncio
+async def test_long_gguf_model_name_persisted_within_field_limits(client: AsyncClient):
+    from app.api.v1.analyze import get_llm_orchestrator
+    from app.main import app
+
+    long_model_path = "/home/user/.cache/huggingface/hub/" + ("a" * 220) + "/Qwen3.6-35B.gguf"
+    assert len(long_model_path) <= FieldLimits.MODEL_NAME_MAX_LEN
+
+    class LongModelNameOrchestrator(FakeLLMOrchestrator):
+        async def execute_structured_task(self, raw_text, profile, custom_json_schema=None, max_retries=3):
+            result, meta = await super().execute_structured_task(raw_text, profile, custom_json_schema, max_retries)
+            meta.model_used = long_model_path
+            return result, meta
+
+    app.dependency_overrides[get_llm_orchestrator] = lambda: LongModelNameOrchestrator()
+
+    res = await client.post(
+        "/api/v1/analyze",
+        json={"text": "Sberbank announced record annual dividend payouts.", "profile": "finance", "save_to_db": True},
+    )
+    assert res.status_code == 201
+    assert res.json()["telemetry"]["model_used"] == long_model_path
+
+
+@pytest.mark.asyncio
+async def test_postgres_fast_path_rag_delegation(monkeypatch: pytest.MonkeyPatch):
+    repo = KnowledgeRepository(session=AsyncMock())
+    monkeypatch.setattr(KnowledgeRepository, "is_postgres", PropertyMock(return_value=True))
+    repo.hybrid_search_postgres = AsyncMock(
+        return_value=[
+            HybridChunkResult(
+                id=42,
+                source_filename="pg_sla.md",
+                chunk_index=0,
+                content="P1 critical incident SLA resolution is 2 hours.",
+                dense_rank=1,
+                lexical_rank=1,
+                hybrid_score=0.016393,
+            )
+        ]
+    )
+
+    rag = HybridRAGEngine(
+        knowledge_repo=repo,
+        embedder=FakeEmbeddingProvider(),
+        llm_orchestrator=FakeLLMOrchestrator(),
+    )
+    response = await rag.query_knowledge_base(question="What is P1 SLA?", top_k=3)
+
+    repo.hybrid_search_postgres.assert_awaited_once()
+    assert "[Source 1]" in response.answer
+    assert response.citations[0].chunk_id == 42
+    assert response.citations[0].source_filename == "pg_sla.md"

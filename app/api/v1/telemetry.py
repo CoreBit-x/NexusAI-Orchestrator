@@ -2,10 +2,15 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
+from app.core.config import settings
 from app.core.security import verify_access_and_rate_limit
 from app.db.repositories import ExecutionLogRepository
 from app.db.session import SessionDep
-from app.domain.schemas import ExecutionLogItem, FinOpsStatsResponse
+from app.domain.schemas import (
+    ExecutionLogItem,
+    FinOpsStatsResponse,
+    ProfileSLAMetricsResponse,
+)
 
 router = APIRouter(
     prefix="/telemetry",
@@ -30,6 +35,28 @@ LogRepoDep = Annotated[ExecutionLogRepository, Depends(get_log_repository)]
 async def get_finops_stats(repo: LogRepoDep) -> FinOpsStatsResponse:
     stats = await repo.get_summary_stats()
     return FinOpsStatsResponse(**stats)
+
+
+@router.get(
+    "/sla-analytics",
+    response_model=list[ProfileSLAMetricsResponse],
+    summary="Get per-profile SLA latency percentiles (p50/p95) and FinOps token spend",
+)
+async def get_profile_sla_analytics(
+    repo: LogRepoDep,
+    days: Annotated[
+        int,
+        Query(ge=1, le=90, description="Lookback aggregation window in days"),
+    ] = 7,
+) -> list[ProfileSLAMetricsResponse]:
+    if settings.db_backend != "postgres":
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="SLA percentile analytics (PERCENTILE_CONT) requires db_backend='postgres'.",
+        )
+
+    metrics = await repo.get_profile_sla_metrics(days=days)
+    return [ProfileSLAMetricsResponse.model_validate(m.model_dump()) for m in metrics]
 
 
 @router.get(

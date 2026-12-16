@@ -13,14 +13,14 @@ Designed for reliable structured data extraction, two-stage hybrid knowledge ret
 ## Key Engineering Highlights
 
 * **Guaranteed Structured Outputs + Self-Correction Loop:** Extracts strict Pydantic v2 models (`finance`, `legal`, `support`, `universal`) or dynamic on-the-fly `custom_json_schema`. Automatically strips reasoning blocks (`<think>...</think>`) and retries malformed JSON with validation error feedback.
-* **Hybrid RAG Engine (`Dense + BM25 + Weighted RRF`):** Combines semantic vector search (Cosine Similarity over normalized embeddings) with sparse lexical matching (Okapi BM25) aggregated via Weighted Reciprocal Rank Fusion (`k = 60.0`) and inline `[Source N]` citations.
+* **Dual-Engine Hybrid RAG (`Dense + BM25 + Weighted RRF`):** Supports zero-dependency in-memory search (SQLite) for fast CI tests and single-pass native PostgreSQL execution (`pgvector` `halfvec` HNSW index + bilingual EN/RU `tsvector` GIN full-text search + SQL Weighted RRF, `k = 60.0`) with inline `[Source N]` citations. See [Database Architecture & Benchmarks](./docs/database_architecture.md).
 * **Multi-Layered Security Guardrails:**
   * Precompiled multilingual heuristic filters blocking direct prompt injections / jailbreaks (EN, RU, ZH, ES, DE, FR).
   * XML context isolation (`<context_data>`) protecting RAG synthesis from indirect prompt injections inside uploaded documents.
   * Filename sanitization against path traversal and sliding-window per-IP rate limiting + constant-time `X-API-Key` verification.
-* **Observability & FinOps Telemetry:** Tracks per-request prompt/completion tokens (including self-correction retries) and end-to-end latency (`latency_ms`) with SQL-level aggregation endpoints.
+* **Observability & FinOps Telemetry:** Tracks per-request prompt/completion tokens (including self-correction retries) and end-to-end latency (`latency_ms`) with SQL-level aggregation and `p50`/`p95` SLA percentile analytics (`GET /api/v1/telemetry/sla-analytics`).
 * **Real-Time SSE Streaming:** Asynchronous Server-Sent Events (`/api/v1/analyze/stream`) with JSON-framed token chunks to preserve low Time-To-First-Token (TTFT).
-* **Swappable Infrastructure Adapters:** Switch seamlessly between local HuggingFace embeddings (`sentence-transformers` via `asyncio.to_thread`) and remote `/v1/embeddings`, as well as SQLite (local dev) and PostgreSQL 16 (Docker/Prod) via environment variables.
+* **Swappable Infrastructure Adapters:** Switch seamlessly between local HuggingFace embeddings (`sentence-transformers` via `asyncio.to_thread`) and remote `/v1/embeddings`, as well as SQLite (local dev) and PostgreSQL 16 + `pgvector` (Docker/Prod) via environment variables.
 
 ---
 
@@ -41,11 +41,11 @@ flowchart TD
 
     Router -->|POST /knowledge/upload| Chunker[Recursive Text Chunker]
     Chunker --> Embedder[Embedding Provider\nLocal E5 / Remote API]
-    Embedder --> ChunkRepo[(PostgreSQL / SQLite\ndocument_chunks)]
+    Embedder --> ChunkRepo[(PostgreSQL + pgvector / SQLite\ndocument_chunks)]
 
     Router -->|POST /knowledge/query| HybridRAG[Hybrid RAG Engine]
-    HybridRAG -->|Dense Cosine| ChunkRepo
-    HybridRAG -->|Sparse Okapi BM25| ChunkRepo
+    HybridRAG -->|Dense HNSW / Cosine| ChunkRepo
+    HybridRAG -->|Sparse GIN / Okapi BM25| ChunkRepo
     HybridRAG -->|Weighted RRF| GroundedLLM[Grounded Synthesis\n&lt;context_data&gt; Isolation]
     GroundedLLM <--> LLM
 
@@ -65,10 +65,12 @@ NexusAI-Orchestrator/
 │   ├── domain/              # Strategy + Registry task profiles & Pydantic v2 contracts
 │   ├── services/            # LLM orchestrator, embedding adapters, Hybrid RAG engine
 │   └── main.py              # FastAPI app assembly, lifespan hooks, global error handler
+├── docs/
+│   └── database_architecture.md  # ER-diagram, HNSW/GIN indexing strategy & EXPLAIN ANALYZE
 ├── tests/                   # Isolated in-memory SQLite integration & unit test suite
 ├── .github/workflows/       # GitHub Actions CI (Ruff linter + Pytest)
 ├── Dockerfile               # Multi-layer Python 3.12 container image
-├── docker-compose.yml       # FastAPI + PostgreSQL 16 orchestration
+├── docker-compose.yml       # FastAPI + PostgreSQL 16 (pgvector) orchestration
 ├── .env.example             # Environment configuration template
 └── requirements.txt         # Pinned production dependencies
 ```
@@ -77,28 +79,52 @@ NexusAI-Orchestrator/
 
 ## Quick Start
 
-### Option 1: Run with Docker Compose (FastAPI + PostgreSQL 16)
+### 1. Clone the Repository
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/CoreBit-x/NexusAI-Orchestrator
-   cd NexusAI-Orchestrator
-   ```
+```bash
+git clone https://github.com/CoreBit-x/NexusAI-Orchestrator
+cd NexusAI-Orchestrator
+```
 
-2. Configure environment variables (optional — sensible defaults are preconfigured):
+### 2. Option A: Run with Docker Compose (FastAPI + PostgreSQL 16 / pgvector)
+
+#### Install Docker & Docker Compose (if not installed)
+
+* **Ubuntu / Debian:**
+  ```bash
+  sudo apt update
+  sudo apt install -y docker.io docker-compose-v2
+  sudo systemctl enable --now docker
+  sudo usermod -aG docker \$USER
+  ```
+* **Void Linux:**
+  ```bash
+  sudo xbps-install -S docker docker-compose
+  sudo ln -s /etc/sv/docker /var/service/
+  sudo usermod -aG docker \$USER
+  ```
+*(Log out and back in after `usermod` so group permissions take effect, or prefix `docker` commands with `sudo`).*
+
+#### Configure and Start the Stack
+
+1. Copy the environment configuration template (optional — sensible defaults are preconfigured):
    ```bash
    cp .env.example .env
    ```
 
-3. Start the stack:
+2. Build and launch the containers:
    ```bash
-   docker compose up --build
+   docker compose up -d --build
    ```
-   Open interactive Swagger UI at **`http://127.0.0`**.
+
+3. Open interactive API documentation in your browser:
+   * **Swagger UI:** `http://127.0.0.1:8000/docs`
+   * **ReDoc:** `http://127.0.0.1:8000
 
 ---
+---
 
-### Option 2: Local Development (SQLite + Local Virtual Environment)
+### 3. Option B: Local Development (SQLite + Local Virtual Environment)
 
 1. Create and activate a virtual environment:
    ```bash
@@ -113,6 +139,9 @@ NexusAI-Orchestrator/
    ```bash
    uvicorn app.main:app --reload --port 8000
    ```
+4. Open interactive API documentation in your browser:
+   * **Swagger UI:** `http://127.0.0.1:8000/docs`
+   * **ReDoc:** `http://127.0.0.1:8000
 
 ---
 
@@ -132,12 +161,18 @@ curl -X 'POST' \
   -H 'accept: */*' \
   -H 'Content-Type: application/json' \
   -d '{
-  "text": "Sberbank board of directors recommended record annual dividend payouts following a 12% net profit increase.",
+    "text": "Sberbank board of directors recommended record annual dividend payouts following a 12% net profit increase.",
     "profile": "finance",
     "save_to_db": true
-}'
+  }'
 ```
 
+### Real-Time SSE Token Streaming (`GET /api/v1/analyze/stream`)
+```bash
+curl -X 'GET' \
+  'http://127.0.0.1:8000/api/v1/analyze/stream?prompt=Explain%20Hybrid%20RAG%20in%20one%20sentence' \
+  -H 'accept: */*'
+```
 
 ### Upload Documents to Hybrid RAG (`POST /api/v1/knowledge/upload`)
 ```bash
@@ -155,17 +190,19 @@ curl -X 'POST' \
   -H 'accept: */*' \
   -H 'Content-Type: application/json' \
   -d '{
-  "question": "What is the resolution SLA for P1 critical incidents?",
-  "top_k": 4
-}'
+    "question": "What is the resolution SLA for P1 critical incidents?",
+    "top_k": 4
+  }'
 ```
 
-### Real-Time SSE Token Streaming (`GET /api/v1/analyze/stream`)
+### Per-Profile SLA Percentiles & FinOps Analytics (`GET /api/v1/telemetry/sla-analytics`, PostgreSQL)
 ```bash
 curl -X 'GET' \
-  'http://127.0.0.1:8000/api/v1/analyze/stream?prompt=Explain%20Hybrid%20RAG%20in%20one%20sentence' \
-  -H 'accept: */*'
+  'http://127.0.0' \
+  -H 'accept: application/json'
 ```
+
+
 
 ---
 
