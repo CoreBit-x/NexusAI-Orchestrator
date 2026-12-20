@@ -21,6 +21,7 @@ Designed for reliable structured data extraction, two-stage hybrid knowledge ret
 * **Observability & FinOps Telemetry:** Tracks per-request prompt/completion tokens (including self-correction retries) and end-to-end latency (`latency_ms`) with SQL-level aggregation and `p50`/`p95` SLA percentile analytics (`GET /api/v1/telemetry/sla-analytics`).
 * **Real-Time SSE Streaming:** Asynchronous Server-Sent Events (`/api/v1/analyze/stream`) with JSON-framed token chunks to preserve low Time-To-First-Token (TTFT).
 * **Swappable Infrastructure Adapters:** Switch seamlessly between local HuggingFace embeddings (`sentence-transformers` via `asyncio.to_thread`) and remote `/v1/embeddings`, as well as SQLite (local dev) and PostgreSQL 16 + `pgvector` (Docker/Prod) via environment variables.
+* **Tool-Calling Agent Loop (`AgentEngine` + `BaseToolProvider`):** Shares one `AsyncGenerator` across REST (`/api/v1/agent/run`) and SSE (`/api/v1/agent/stream`) with AST math (`safe_eval_math`), Hybrid RAG lookup, and SHA-256 duplicate guards. See [Agent Architecture](./docs/agent_architecture.md).
 
 ---
 
@@ -50,6 +51,11 @@ flowchart TD
     GroundedLLM <--> LLM
 
     Router -->|GET /telemetry/*| LogRepo
+
+    Router -->|POST /agent/run or /stream| Agent[AgentEngine ReAct Loop]
+    Agent <--> Tools[LocalToolRegistry: AST Math & Hybrid RAG]
+    Agent <--> LLM
+
 ```
 
 ---
@@ -59,22 +65,22 @@ flowchart TD
 ```text
 NexusAI-Orchestrator/
 ├── app/
-│   ├── api/v1/              # Versioned REST endpoints (analyze, knowledge, telemetry)
+│   ├── api/v1/              # Versioned REST/SSE endpoints (analyze, knowledge, telemetry, agent)
 │   ├── core/                # Pydantic settings, domain exceptions, guardrails, rate limiter
 │   ├── db/                  # Async SQLAlchemy 2.0 engine, ORM models, Repository pattern
-│   ├── domain/              # Strategy + Registry task profiles & Pydantic v2 contracts
-│   ├── services/            # LLM orchestrator, embedding adapters, Hybrid RAG engine
+│   ├── domain/              # Task profiles, Pydantic v2 contracts & tool registry (tools.py)
+│   ├── services/            # LLM orchestrator, embeddings, Hybrid RAG & AgentEngine (agent_engine.py)
 │   └── main.py              # FastAPI app assembly, lifespan hooks, global error handler
 ├── docs/
+│   ├── agent_architecture.md     # ReAct tool-calling flow, AST math sandbox & loop guards
 │   └── database_architecture.md  # ER-diagram, HNSW/GIN indexing strategy & EXPLAIN ANALYZE
-├── tests/                   # Isolated in-memory SQLite integration & unit test suite
+├── tests/                   # Unit, API integration & agent loop tests (test_agent.py)
 ├── .github/workflows/       # GitHub Actions CI (Ruff linter + Pytest)
 ├── Dockerfile               # Multi-layer Python 3.12 container image
 ├── docker-compose.yml       # FastAPI + PostgreSQL 16 (pgvector) orchestration
 ├── .env.example             # Environment configuration template
 └── requirements.txt         # Pinned production dependencies
 ```
-
 ---
 
 ## Quick Start
@@ -95,13 +101,13 @@ cd NexusAI-Orchestrator
   sudo apt update
   sudo apt install -y docker.io docker-compose-v2
   sudo systemctl enable --now docker
-  sudo usermod -aG docker \$USER
+  sudo usermod -aG docker $USER
   ```
 * **Void Linux:**
   ```bash
   sudo xbps-install -S docker docker-compose
   sudo ln -s /etc/sv/docker /var/service/
-  sudo usermod -aG docker \$USER
+  sudo usermod -aG docker $USER
   ```
 *(Log out and back in after `usermod` so group permissions take effect, or prefix `docker` commands with `sudo`).*
 
@@ -119,7 +125,7 @@ cd NexusAI-Orchestrator
 
 3. Open interactive API documentation in your browser:
    * **Swagger UI:** `http://127.0.0.1:8000/docs`
-   * **ReDoc:** `http://127.0.0.1:8000
+   * **ReDoc:** `http://127.0.0.1:8000`
 
 ---
 ---
@@ -141,7 +147,7 @@ cd NexusAI-Orchestrator
    ```
 4. Open interactive API documentation in your browser:
    * **Swagger UI:** `http://127.0.0.1:8000/docs`
-   * **ReDoc:** `http://127.0.0.1:8000
+   * **ReDoc:** `http://127.0.0.1:8000`
 
 ---
 
@@ -202,13 +208,35 @@ curl -X 'GET' \
   -H 'accept: application/json'
 ```
 
+### Execute the ReAct loop and return the final answer with full step-by-step trace. (`POST /api/v1/agent/run`)
+```bash
+curl -X 'POST' \
+  'http://127.0.0.1:8000/api/v1/agent/run' \
+  -H 'accept: */*' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "goal": "Calculate (125 * 4) + 37 using the calculator tool.",
+  "max_iterations": 5
+}'
+```
 
-
+### Stream each reasoning/tool event in real time using Server-Sent Events (SSE). (`POST /api/v1/agent/stream`)
+```bash
+curl -N -X 'POST' \
+  'http://127.0.0.1:8000/api/v1/agent/stream' \
+  -H 'accept: text/event-stream' \
+  -H 'Content-Type: application/json' \
+  -d '{
+  "goal": "Explain in one sentence what HTTP status 501 means.",
+  "max_iterations": 5
+}'
+```
 ---
 
 ## Running Tests
 
-The test suite uses an isolated in-memory SQLite database (`aiosqlite`), `ASGITransport`, and deterministic mock providers so all unit and integration tests run in under a second without external GPU or network dependencies:
+The test suite uses an isolated in-memory SQLite database (`aiosqlite`), `ASGITransport`, and deterministic mock providers to verify core utilities, API endpoints, the AST math sandbox, and the tool-calling agent loop (including duplicate-call blocking and SSE streaming) in under a second without external GPU or network dependencies:
+
 
 ```bash
 pytest -v

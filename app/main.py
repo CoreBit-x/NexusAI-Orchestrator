@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from app.api.v1.agent import router as agent_router
 from app.api.v1.analyze import router as analyze_router
 from app.api.v1.knowledge import router as knowledge_router
 from app.api.v1.telemetry import router as telemetry_router
@@ -68,6 +69,7 @@ async def nexus_domain_exception_handler(request: Request, exc: NexusBaseError) 
 app.include_router(analyze_router, prefix="/api/v1")
 app.include_router(knowledge_router, prefix="/api/v1")
 app.include_router(telemetry_router, prefix="/api/v1")
+app.include_router(agent_router, prefix="/api/v1")
 
 
 @app.get("/health", tags=["System"], summary="Service healthcheck and active provider status")
