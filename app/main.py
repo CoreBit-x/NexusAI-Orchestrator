@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -14,6 +15,7 @@ from app.core.config import settings
 from app.core.exceptions import NexusBaseError
 from app.db import models  # noqa: F401  # Ensure ORM models are registered on Base.metadata
 from app.db.session import Base, engine
+from app.services.mcp_manager import MCPCatalogManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,14 +25,23 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize database extensions and schema on startup, dispose connection pool on shutdown."""
     async with engine.begin() as conn:
-        if settings.db_backend == "postgres":
+        if settings.db_backend == "postgresql":
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
-    yield
-    await engine.dispose()
 
+    mcp_manager = MCPCatalogManager(
+        config_path=os.getenv("MCP_SERVERS_CONFIG"),
+        disallowed_tools={"delete_file", "execute_shell_command"},
+        max_output_chars=8000,
+    )
+    await mcp_manager.startup()
+    app.state.mcp_manager = mcp_manager
+    try:
+        yield
+    finally:
+        await mcp_manager.shutdown()
+        await engine.dispose()
 
 
 app = FastAPI(

@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     postgres_password: str = "nexus_pass"
     postgres_db: str = "nexus_db"
 
+    # Openspec
+    openspec_dir: str = "/app/openspec"
+
     @computed_field
     @property
     def database_url(self) -> str:

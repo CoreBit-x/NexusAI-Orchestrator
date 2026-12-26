@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "fetch": {
+      "url": "http://host.docker.internal:9101/mcp",
+      "allowed_tools": [
+        "fetch"
+      ]
+    },
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CONTEXT7_API_KEY}"
+      },
+      "allowed_tools": [
+        "resolve-library-id",
+        "query-docs"
+      ]
+    }
+  }
+}

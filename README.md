@@ -22,6 +22,8 @@ Designed for reliable structured data extraction, two-stage hybrid knowledge ret
 * **Real-Time SSE Streaming:** Asynchronous Server-Sent Events (`/api/v1/analyze/stream`) with JSON-framed token chunks to preserve low Time-To-First-Token (TTFT).
 * **Swappable Infrastructure Adapters:** Switch seamlessly between local HuggingFace embeddings (`sentence-transformers` via `asyncio.to_thread`) and remote `/v1/embeddings`, as well as SQLite (local dev) and PostgreSQL 16 + `pgvector` (Docker/Prod) via environment variables.
 * **Tool-Calling Agent Loop (`AgentEngine` + `BaseToolProvider`):** Shares one `AsyncGenerator` across REST (`/api/v1/agent/run`) and SSE (`/api/v1/agent/stream`) with AST math (`safe_eval_math`), Hybrid RAG lookup, and SHA-256 duplicate guards. See [Agent Architecture](./docs/agent_architecture.md).
+* **Deferred MCP Tool Catalog (`MCPCatalogManager` + `DeferredMCPToolProvider`):** Connects external Streamable HTTP MCP servers configured in `mcp_servers.json` during FastAPI lifespan startup with per-server fault isolation, environment-variable secret expansion (`${CONTEXT7_API_KEY}`), per-server `allowed_tools` allow-lists, and two-step lazy discovery (`discover_tools` / `call_mcp_tool`) to keep the LLM context window compact. See [MCP, OpenSpec & ECC Architecture](./docs/mcp_and_openspec_architecture.md).
+* **Spec-Driven Workflows & ECC Instruction Loader (`OpenSpec` + `ECCInstructionLoader`):** Registers path-traversal-guarded specification readers (`openspec_list_changes`, `openspec_read_change`) alongside a cached, character-budgeted skill loader (`ECCInstructionLoader` with YAML frontmatter stripping) for structured agent engineering.
 
 ---
 
@@ -53,7 +55,10 @@ flowchart TD
     Router -->|GET /telemetry/*| LogRepo
 
     Router -->|POST /agent/run or /stream| Agent[AgentEngine ReAct Loop]
-    Agent <--> Tools[LocalToolRegistry: AST Math & Hybrid RAG]
+    Agent <--> Composite[CompositeToolProvider]
+    Composite <--> LocalTools[LocalToolRegistry\nAST Math, Hybrid RAG & OpenSpec]
+    Composite <--> DeferredMCP[DeferredMCPToolProvider\ndiscover_tools & call_mcp_tool]
+    DeferredMCP <--> MCP[(External MCP Servers\nmcp_servers.json)]
     Agent <--> LLM
 
 ```
@@ -68,16 +73,19 @@ NexusAI-Orchestrator/
 │   ├── api/v1/              # Versioned REST/SSE endpoints (analyze, knowledge, telemetry, agent)
 │   ├── core/                # Pydantic settings, domain exceptions, guardrails, rate limiter
 │   ├── db/                  # Async SQLAlchemy 2.0 engine, ORM models, Repository pattern
-│   ├── domain/              # Task profiles, Pydantic v2 contracts & tool registry (tools.py)
-│   ├── services/            # LLM orchestrator, embeddings, Hybrid RAG & AgentEngine (agent_engine.py)
+│   ├── domain/              # Profiles, schemas, tools, Deferred MCP catalog & ECC skill loader
+│   ├── services/            # LLM, embeddings, Hybrid RAG, AgentEngine & MCPCatalogManager
 │   └── main.py              # FastAPI app assembly, lifespan hooks, global error handler
 ├── docs/
-│   ├── agent_architecture.md     # ReAct tool-calling flow, AST math sandbox & loop guards
-│   └── database_architecture.md  # ER-diagram, HNSW/GIN indexing strategy & EXPLAIN ANALYZE
-├── tests/                   # Unit, API integration & agent loop tests (test_agent.py)
+│   ├── agent_architecture.md            # ReAct tool-calling flow, AST math sandbox & loop guards
+│   ├── database_architecture.md         # ER-diagram, HNSW/GIN indexing strategy & EXPLAIN ANALYZE
+│   └── mcp_and_openspec_architecture.md # Deferred MCP catalog, OpenSpec tools & ECC loader
+├── openspec/                # Spec-driven change proposals & design artifacts
+├── tests/                   # Unit, API, agent, MCP catalog & ECC skill tests
 ├── .github/workflows/       # GitHub Actions CI (Ruff linter + Pytest)
 ├── Dockerfile               # Multi-layer Python 3.12 container image
 ├── docker-compose.yml       # FastAPI + PostgreSQL 16 (pgvector) orchestration
+├── mcp_servers.json         # External MCP server configuration & allow-lists
 ├── .env.example             # Environment configuration template
 └── requirements.txt         # Pinned production dependencies
 ```
@@ -231,18 +239,60 @@ curl -N -X 'POST' \
   "max_iterations": 5
 }'
 ```
+*(Note: The exact same JSON payload also works with the synchronous `POST /api/v1/agent/run` endpoint to return the complete trace in a single response.)*
+
+#### Spec-Driven Task Inspection via OpenSpec (openspec_list_changes / openspec_read_change)
+```bash
+curl -N -X 'POST' \
+  'http://127.0.0.1:8000/api/v1/agent/stream' \
+  -H 'accept: text/event-stream' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "goal": "List active OpenSpec changes and read the tasks for the first change proposal.",
+    "max_iterations": 20
+  }'
+```
+#### Live Library Documentation Lookup via Context7 MCP (discover_tools + call_mcp_tool)
+```bash
+curl -N -X 'POST' \
+  'http://127.0.0.1:8000/api/v1/agent/stream' \
+  -H 'accept: text/event-stream' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "goal": "Discover Context7 documentation tools and query official FastAPI lifespan patterns with yield.",
+    "max_iterations": 20
+  }'
+```
+#### Live External Web Metadata Retrieval via Local Fetch MCP (fetch)
+```bash
+curl -N -X 'POST' \
+  'http://127.0.0.1:8000/api/v1/agent/stream' \
+  -H 'accept: text/event-stream' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "goal": "Discover web fetching MCP tools and retrieve live JSON release metadata for the mcp package from https://pypi.org.",
+    "max_iterations": 20
+  }'
+```
+
 ---
 
 ## Running Tests
 
-The test suite uses an isolated in-memory SQLite database (`aiosqlite`), `ASGITransport`, and deterministic mock providers to verify core utilities, API endpoints, the AST math sandbox, and the tool-calling agent loop (including duplicate-call blocking and SSE streaming) in under a second without external GPU or network dependencies:
+The test suite uses an isolated in-memory SQLite database (`aiosqlite`), `ASGITransport`, and deterministic mock providers to verify core utilities, API endpoints, the AST math sandbox, the tool-calling agent loop (including duplicate-call blocking and SSE streaming), deferred MCP catalog discovery/allow-lists (`test_mcp_catalog.py`), and bounded ECC skill loading (`test_ecc_skills.py`) in under a second without external GPU or network dependencies:
 
 
 ```bash
 pytest -v
 ```
-
 ---
+
+## Architecture Documentation
+
+1. [Database Architecture & Hybrid RAG Benchmarks](./docs/database_architecture.md) — ER-diagram, `pgvector` `halfvec` HNSW + bilingual EN/RU `tsvector` GIN indexing strategy, Weighted RRF fusion, and `EXPLAIN ANALYZE` metrics.
+2. [Agent Loop & Tool-Calling Architecture](./docs/agent_architecture.md) — ReAct execution flow, restricted AST math evaluator (`safe_eval_math`), Hybrid RAG tool bridge, and SHA-256 loop guards.
+3. [MCP Catalog, OpenSpec & ECC Skills Architecture](./docs/mcp_and_openspec_architecture.md) — Two-stage deferred MCP tool discovery (`discover_tools` / `call_mcp_tool`), `allowed_tools` allow-list enforcement, path-safe OpenSpec readers, and bounded ECC skill loading.
+
 
 ## License & Attribution
 

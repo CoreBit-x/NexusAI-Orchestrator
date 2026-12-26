@@ -36,10 +36,18 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus_pass}
       POSTGRES_DB: ${POSTGRES_DB:-nexus_db}
       LLM_BASE_URL: http://host.docker.internal:8865/v1
+      MCP_SERVERS_CONFIG: /app/mcp_servers.json
+      CONTEXT7_API_KEY: ${CONTEXT7_API_KEY:-}
     ports:
       - "8000:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    volumes:
+      - ./mcp_servers.json:/app/mcp_servers.json:ro
+      - ./app:/app/app:ro
+      - ./openspec:/app/openspec:ro
+
 
 volumes:
   pg_data:
+
